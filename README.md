@@ -124,6 +124,7 @@ Cada tela tem os próprios arquivos e nada mais precisa ser mexido:
 Na interface: `call("<área>", "<método>", {args})` (de `js/lib.js`) devolve o JSON do `dispatch`.
 Eventos do backend: `app.emit("<área>-<evento>", payload)` no Rust e `listen("<área>-<evento>", cb)` no JS.
 Tarefas longas com saída ao vivo (com ou sem root via `pkexec`): `jobs::spawn` no Rust e `runJob` (`js/pkgjob.js`) no JS.
+A saída delas também fica em `~/.local/state/reset-explode/tarefas.log`.
 
 Áreas: `energy` (Energia), `network` (Rede), `games` (Biblioteca, FPS estimado, Gargalo), `overlay`, `bench`
 (Benchmark), `stress` (Stress test), `oc` (Overclock), `tools` (Otimização, Inicialização), `maker` (Portas e

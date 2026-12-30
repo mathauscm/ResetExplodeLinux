@@ -225,7 +225,7 @@ pub enum PkgAction {
 
 pub const PACMAN: &str = "/usr/bin/pacman";
 
-/// Argumentos do pacman para a ação (o app chama `pkexec /usr/bin/pacman <args>`).
+/// Argumentos do pacman para a ação; `pkg_command` monta o comando que roda de fato.
 pub fn pacman_args(action: &PkgAction) -> Result<Vec<String>, String> {
     let check = |list: &[String]| match list.iter().find(|p| !valid_package(p)) {
         Some(bad) => Err(format!("nome de pacote inválido: {bad}")),
@@ -263,6 +263,63 @@ pub fn pacman_args(action: &PkgAction) -> Result<Vec<String>, String> {
         }
     }
     Ok(args)
+}
+
+const SH: &str = "/usr/bin/sh";
+
+/// Atualizar/instalar em duas etapas numa única autorização: baixa tudo (até 3 vezes, porque os espelhos falham
+/// de vez em quando e o que já desceu fica no cache) e só então instala. `$1` é o pacman, o resto são as opções.
+/// - Só tenta de novo se a lista de pacotes fecha (`-Sup`): erro de dependência não se resolve repetindo.
+/// - `trap '' PIPE`: fechar o app no meio não pode matar o pacman quando ele escrever na saída sem leitor.
+const UPGRADE_SCRIPT: &str = r#"trap '' PIPE
+export LC_ALL=C
+pacman=$1
+shift
+try=1
+until "$pacman" -Syuw "$@"; do
+    code=$?
+    [ "$try" -lt 3 ] || exit "$code"
+    "$pacman" -Sup "$@" >/dev/null 2>&1 || exit "$code"
+    try=$((try + 1))
+    echo "O download falhou. Tentativa $try de 3 (o que já foi baixado é aproveitado)..."
+    sleep "${RESET_RETRY_WAIT:-5}"
+done
+exec "$pacman" -Su "$@""#;
+
+/// Comando completo da ação, para rodar com root: (programa, argumentos).
+pub fn pkg_command(action: &PkgAction) -> Result<(&'static str, Vec<String>), String> {
+    let args = pacman_args(action)?;
+    if matches!(action, PkgAction::Remove { .. }) {
+        return Ok((PACMAN, args));
+    }
+    let mut a: Vec<String> = ["-c", UPGRADE_SCRIPT, "sh", PACMAN].map(String::from).into();
+    a.extend(args.into_iter().skip(1)); // o "-Syu" é dividido em etapas pelo script
+    Ok((SH, a))
+}
+
+/// Traduz o motivo de o pacman ter falhado, a partir das linhas da saída. None se não reconhecer.
+pub fn explain_failure(lines: &[String]) -> Option<&'static str> {
+    // do fim para o começo: o erro que encerrou o pacman é o último
+    lines.iter().rev().filter(|l| l.starts_with("error:")).find_map(|l| {
+        let has = |s: &str| l.contains(s);
+        if has("unable to lock database") {
+            Some("Outro programa está mexendo nos pacotes agora. Espere ele terminar e tente de novo.")
+        } else if has("not enough free disk space") {
+            Some("Falta espaço livre no disco.")
+        } else if has("conflicting files") {
+            Some("Há arquivos no sistema que o pacote novo também traz (veja \"exists in filesystem\" no registro). Nada foi instalado.")
+        } else if has("conflicting dependencies") || has("unresolvable package conflicts") {
+            Some("Um pacote novo conflita com outro já instalado e a troca precisa ser confirmada por você: rode \"sudo pacman -Syu\" no terminal.")
+        } else if has("could not satisfy dependencies") {
+            Some("As versões dos pacotes não combinam entre si. Atualize tudo junto ou tente mais tarde: o servidor pode estar no meio de uma atualização.")
+        } else if has("invalid or corrupted package") {
+            Some("Um pacote veio corrompido ou com assinatura inválida. Nada foi instalado; tente de novo.")
+        } else if has("failed to retrieve") || has("failed retrieving") || has("failed to synchronize") || has("download library error") {
+            Some("Não deu para baixar todos os pacotes: a internet ou os servidores (espelhos) falharam. Nada foi instalado, e o que já baixou será aproveitado. Tente de novo em alguns minutos.")
+        } else {
+            None
+        }
+    })
 }
 
 /// Outro programa (pamac, terminal com pacman...) está mexendo nos pacotes agora.
@@ -315,5 +372,51 @@ mod tests {
         assert!(valid_package("gtk3"));
         assert!(valid_package("lib32-nvidia-utils"));
         assert!(valid_package("libc++"));
+    }
+
+    /// Roda o script de verdade com um pacman falso, que falha nos primeiros `fails` downloads.
+    fn run_upgrade(name: &str, fails: u32, resolves: bool) -> (Option<i32>, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("re-pacman-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fake, calls) = (dir.join("pacman"), dir.join("calls"));
+        let body = format!(
+            "#!/bin/sh\necho \"$*\" >> '{c}'\ncase $1 in\n-Syuw) [ \"$(grep -c Syuw '{c}')\" -gt {fails} ];;\n-Sup) {resolves};;\nesac\n",
+            c = calls.display()
+        );
+        std::fs::write(&fake, body).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (program, mut args) = pkg_command(&PkgAction::Upgrade { ignore: vec!["mesa".into()] }).unwrap();
+        assert_eq!(args[3], PACMAN);
+        args[3] = fake.to_string_lossy().into_owned();
+        let out = Command::new(program).args(&args).env("RESET_RETRY_WAIT", "0").output().unwrap();
+        let log = std::fs::read_to_string(&calls).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (out.status.code(), log.lines().map(|l| l.split(' ').next().unwrap().to_string()).collect())
+    }
+
+    #[test]
+    fn download_tenta_de_novo_antes_de_instalar() {
+        assert_eq!(run_upgrade("ok", 0, true), (Some(0), vec!["-Syuw".into(), "-Su".into()]));
+        let (code, calls) = run_upgrade("volta", 2, true);
+        assert_eq!((code, calls.last().unwrap().as_str()), (Some(0), "-Su"));
+        // servidor fora do ar: desiste na terceira e não instala
+        let (code, calls) = run_upgrade("fora", 9, true);
+        assert_eq!(code, Some(1));
+        assert_eq!(calls.iter().filter(|c| *c == "-Syuw").count(), 3);
+        assert!(!calls.contains(&"-Su".to_string()));
+        // dependência que não fecha: não adianta repetir
+        assert_eq!(run_upgrade("deps", 9, false), (Some(1), vec!["-Syuw".into(), "-Sup".into()]));
+    }
+
+    #[test]
+    fn motivo_da_falha() {
+        let why = |l: &[&str]| explain_failure(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let net = why(&["error: failed to commit transaction (failed to retrieve some files)", "Errors occurred, no packages were upgraded."]);
+        assert!(net.unwrap().contains("baixar"));
+        // o download falhou, mas a segunda tentativa passou e o que parou foi outra coisa
+        let last = why(&["error: failed retrieving file 'a' from b : 404", "error: failed to commit transaction (conflicting files)"]);
+        assert!(last.unwrap().contains("exists in filesystem"));
+        assert!(why(&["warning: x"]).is_none());
     }
 }

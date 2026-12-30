@@ -11,6 +11,15 @@ pub fn self_exe() -> std::io::Result<std::path::PathBuf> {
     }
 }
 
+/// Registro das tarefas longas (pacman, ajustes...): ~/.local/state/reset-explode/tarefas.log
+pub fn jobs_log_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("reset-explode/tarefas.log"))
+}
+
 /// Lê um arquivo de texto do /sys ou /proc e tira espaços/quebra de linha. None se não existe ou está vazio.
 pub fn read_trim(path: impl AsRef<Path>) -> Option<String> {
     let s = fs::read_to_string(path).ok()?;

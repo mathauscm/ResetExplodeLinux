@@ -125,11 +125,12 @@ async fn apps_catalog() -> Result<Vec<apps::CatalogApp>, ()> {
 /// Roda o pacman com root (atualizar, instalar, remover). A saída vai para a interface pelos eventos de `jobs`.
 #[tauri::command]
 fn pkg_run(app: AppHandle, action: PkgAction) -> Result<(), String> {
-    let args = packages::pacman_args(&action)?;
+    let (program, args) = packages::pkg_command(&action)?;
+    let label = format!("pacman {}", packages::pacman_args(&action)?.join(" "));
     if packages::pacman_locked() {
         return Err("outro programa está instalando ou atualizando pacotes agora. Espere ele terminar e tente de novo.".into());
     }
-    jobs::spawn(&app, true, packages::PACMAN, &args)
+    jobs::spawn_as(&app, true, program, &args, &label)
 }
 
 /// Teste de fumaça (`RESET_SMOKE=1`): a interface passa por todas as telas sozinha e manda os erros
